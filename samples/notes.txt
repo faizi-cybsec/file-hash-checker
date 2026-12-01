@@ -1,0 +1,2 @@
+Sample notes for the file-hash-checker demo.
+Edit this file after creating a baseline to see a MODIFIED report.
