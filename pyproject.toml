@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "file-hash-checker"
+version = "2.1.0"
+description = "File integrity monitoring in Python: 6 hash algorithms, baseline tamper detection with optional HMAC signing, offline IOC blocklist checks, JSON/CSV reports"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Faizan Ahmed" }]
+keywords = ["file-integrity", "hashing", "fim", "cybersecurity", "blue-team", "ioc"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy"]
+
+[project.scripts]
+hash-checker = "hash_checker:main"
+
+[project.urls]
+Homepage = "https://github.com/faizi-cybsec/file-hash-checker"
+
+[tool.setuptools]
+py-modules = ["hash_checker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = [".", "tests"]
+extend-exclude = ["samples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+
+[tool.mypy]
+files = ["hash_checker.py"]
+python_version = "3.10"
+strict = true
