@@ -1,0 +1,5 @@
+# Sample blocklist for file-hash-checker.
+# Formats: a bare hash, "hash,name", or "hash  name". Lines starting with # are comments.
+# These are the hashes of the harmless EICAR anti-malware test file (samples/eicar.com).
+44d88612fea8a8f36de82e1278abb02f  EICAR test file (harmless)
+275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f  EICAR test file (harmless)
