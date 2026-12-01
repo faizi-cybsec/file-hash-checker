@@ -1,609 +1,1001 @@
-"""Tests for hash_checker (pytest; the tool itself is standard library only)."""
+#!/usr/bin/env python3
+"""File Integrity & Hash Checker — v2.1.0.
+
+A zero-dependency Python CLI tool to:
+  * compute MD5 / SHA-1 / SHA-256 / SHA-512 / SHA3-256 / BLAKE2b hashes
+    for single files, whole directory trees, or a text string (single pass per file),
+  * verify a file against a known hash, or a whole coreutils-style checksum file,
+  * create a baseline manifest of a directory and later check it for
+    modified, missing, or newly added files (file integrity monitoring),
+    optionally signed with an HMAC so a tampered manifest is detected,
+  * flag files whose hashes appear in a known-bad hash blocklist
+    (offline malware-hash checking, the way a SOC analyst triages IOCs),
+  * find duplicate files.
+
+MD5 and SHA-1 are kept for compatibility, integrity checks and matching known
+IOC hashes. They are NOT collision resistant and must not be used as security
+controls. Prefer SHA-256 or better.
+
+Standard library only. Author: Faizan Ahmed (faizi-cybsec).
+"""
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import csv
+import fnmatch
 import hashlib
+import hmac
 import json
 import os
-import shutil
+import re
 import sys
+from collections.abc import Iterable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
-
-import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import hash_checker as hc  # noqa: E402
-
-# Known test vectors.
-ABC_MD5 = "900150983cd24fb0d6963f7d28e17f72"
-ABC_SHA1 = "a9993e364706816aba3e25717850c26c9cd0d89d"
-ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-EMPTY_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
-EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-EICAR_MD5 = "44d88612fea8a8f36de82e1278abb02f"
-EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
-KEY_ENV = hc.HMAC_ENV_VAR
-
-
-def _symlinks_work() -> bool:
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        try:
-            os.symlink(Path(tmp) / "target", Path(tmp) / "link")
-        except (OSError, NotImplementedError):
-            return False
-    return True
-
-
-needs_symlinks = pytest.mark.skipif(not _symlinks_work(), reason="symlinks not permitted on this platform")
-
-
-@pytest.fixture
-def tree(tmp_path: Path) -> Path:
-    root = tmp_path / "watch"
-    (root / "sub").mkdir(parents=True)
-    (root / "one.txt").write_bytes(b"one")
-    (root / "sub" / "two.txt").write_bytes(b"two")
-    return root
-
-
-def run(capsys: pytest.CaptureFixture[str], *argv: str | Path) -> tuple[int, str, str]:
-    code = hc.main([str(a) for a in argv])
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
-
-
-# ---------------------------------------------------------------- hashing
-
-
-def test_known_vectors_abc(tmp_path: Path) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    hashes = hc.hash_file(f, ("md5", "sha1", "sha256"))
-    assert hashes == {"md5": ABC_MD5, "sha1": ABC_SHA1, "sha256": ABC_SHA256}
-
-
-def test_empty_file_vectors(tmp_path: Path) -> None:
-    f = tmp_path / "empty.bin"
-    f.write_bytes(b"")
-    hashes = hc.hash_file(f, ("md5", "sha256"))
-    assert hashes["md5"] == EMPTY_MD5
-    assert hashes["sha256"] == EMPTY_SHA256
-
-
-def test_large_file_chunked_and_all_algorithms(tmp_path: Path) -> None:
-    data = b"A" * (hc.CHUNK_SIZE * 2 + 123)
-    f = tmp_path / "big.bin"
-    f.write_bytes(data)
-    hashes = hc.hash_file(f)
-    for algo in hc.SUPPORTED_ALGOS:
-        assert hashes[algo] == hashlib.new(algo, data).hexdigest()
-
-
-def test_detect_algorithm() -> None:
-    assert hc.detect_algorithm(ABC_MD5) == "md5"
-    assert hc.detect_algorithm(ABC_SHA1) == "sha1"
-    assert hc.detect_algorithm(ABC_SHA256) == "sha256"
-    assert hc.detect_algorithm("xyz") is None
-
-
-def test_eicar_sample_hashes() -> None:
-    sample = Path(__file__).resolve().parent.parent / "samples" / "eicar.com"
-    if not sample.exists():  # some antivirus products quarantine the EICAR test file
-        pytest.skip("samples/eicar.com not present (quarantined by antivirus?)")
-    assert sample.stat().st_size == 68
-    hashes = hc.hash_file(sample, ("md5", "sha256"))
-    assert hashes == {"md5": EICAR_MD5, "sha256": EICAR_SHA256}
-
-
-# ---------------------------------------------------------------- --verify
-
-
-def test_verify_match_and_mismatch(tmp_path: Path) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    assert hc.main([str(f), "--verify", ABC_SHA256]) == 0
-    assert hc.main([str(f), "--verify", EMPTY_SHA256]) == 1
-
-
-def test_verify_with_explicit_algo_sha3_256(tmp_path: Path) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    sha3 = hashlib.sha3_256(b"abc").hexdigest()
-    assert hc.main([str(f), "--verify", sha3, "--algo", "sha3_256"]) == 0
-    assert hc.main([str(f), "--verify", sha3]) == 1  # length auto-detect still reads 64 hex as SHA-256
-
-
-def test_verify_usage_errors(tmp_path: Path) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    assert hc.main([str(f), "--verify", "abc123"]) == 2  # unknown length
-    assert hc.main([str(f), "--verify", ABC_MD5, "--algo", "sha256"]) == 2  # length does not fit algo
-    assert hc.main([str(f), "--verify", ABC_SHA256, "--algo", "md5", "--algo", "sha256"]) == 2
-
-
-# ---------------------------------------------------------------- baseline / check
-
-
-def test_manifest_entries_have_sha256_size_mtime(tree: Path) -> None:
-    manifest = hc.build_manifest(tree)
-    entry = manifest["files"]["one.txt"]
-    assert entry["sha256"] == hashlib.sha256(b"one").hexdigest()
-    assert entry["size"] == 3
-    assert isinstance(entry["mtime_ns"], int)
-
-
-def test_check_clean_and_buckets(tree: Path) -> None:
-    manifest = hc.build_manifest(tree)
-    assert len(hc.check_manifest(manifest)["ok"]) == 2
-    (tree / "one.txt").write_bytes(b"tampered")
-    (tree / "sub" / "two.txt").unlink()
-    (tree / "three.txt").write_bytes(b"three")
-    result = hc.check_manifest(manifest)
-    assert result["modified"] == ["one.txt"]
-    assert result["missing"] == [str(Path("sub") / "two.txt")]
-    assert result["new"] == ["three.txt"]
-
-
-def test_baseline_check_cli_exit_codes(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    manifest = tmp_path / "base.json"
-    assert run(capsys, tree, "--baseline", manifest)[0] == 0
-    assert run(capsys, "--check", manifest)[0] == 0
-    (tree / "one.txt").write_bytes(b"changed")
-    code, out, _ = run(capsys, "--check", manifest)
-    assert code == 1
-    assert "MODIFIED" in out and "one.txt" in out
-
-
-def test_check_bad_inputs_exit_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert run(capsys, "--check", tmp_path / "nope.json")[0] == 2
-    bad = tmp_path / "bad.json"
-    bad.write_text("{not json", encoding="utf-8")
-    assert run(capsys, "--check", bad)[0] == 2
-    bad.write_text('{"hello": 1}', encoding="utf-8")
-    assert run(capsys, "--check", bad)[0] == 2
-    assert run(capsys, tmp_path / "missing_dir", "--baseline", tmp_path / "m.json")[0] == 2
-
-
-def test_v1_manifest_still_checks(tree: Path) -> None:
-    manifest = hc.build_manifest(tree)
-    for entry in manifest["files"].values():
-        del entry["mtime_ns"]
-    assert len(hc.check_manifest(manifest)["ok"]) == 2
-    (tree / "one.txt").write_bytes(b"changed")
-    assert hc.check_manifest(manifest)["modified"] == ["one.txt"]
-
-
-def test_root_override(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    manifest = tmp_path / "base.json"
-    assert run(capsys, tree, "--baseline", manifest)[0] == 0
-    moved = tmp_path / "moved"
-    shutil.copytree(tree, moved)
-    shutil.rmtree(tree)
-    assert run(capsys, "--check", manifest)[0] == 1  # stored root is gone
-    assert run(capsys, "--check", manifest, "--root", moved)[0] == 0
-    assert run(capsys, "--check", manifest, "--root", tmp_path / "nowhere")[0] == 2
-
-
-# ---------------------------------------------------------------- signed baselines
-
-
-def test_signed_baseline_valid(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv(KEY_ENV, "demo-key")
-    manifest = tmp_path / "sig.json"
-    assert run(capsys, tree, "--baseline", manifest, "--sign")[0] == 0
-    saved = json.loads(manifest.read_text(encoding="utf-8"))
-    assert saved["signature"]["algo"] == "HMAC-SHA256"
-    assert len(saved["signature"]["value"]) == 64
-    code, out, _ = run(capsys, "--check", manifest)
-    assert code == 0 and "Signature valid" in out
-
-
-def test_signed_manifest_tamper_is_rejected(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv(KEY_ENV, "demo-key")
-    manifest = tmp_path / "sig.json"
-    run(capsys, tree, "--baseline", manifest, "--sign")
-    text = manifest.read_text(encoding="utf-8")
-    digest = hashlib.sha256(b"one").hexdigest()
-    flipped = ("0" if digest[0] != "0" else "1") + digest[1:]
-    manifest.write_text(text.replace(digest, flipped), encoding="utf-8")
-    code, out, _ = run(capsys, "--check", manifest)
-    assert code == 1
-    assert "SIGNATURE INVALID" in out
-    assert "OK " not in out and "MODIFIED" not in out  # contents are not trusted or compared
-
-
-def test_signed_manifest_wrong_key_is_rejected(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv(KEY_ENV, "key-one")
-    manifest = tmp_path / "sig.json"
-    run(capsys, tree, "--baseline", manifest, "--sign")
-    monkeypatch.setenv(KEY_ENV, "key-two")
-    assert run(capsys, "--check", manifest)[0] == 1
-
-
-def test_missing_key_exit_2(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv(KEY_ENV, raising=False)
-    manifest = tmp_path / "sig.json"
-    assert run(capsys, tree, "--baseline", manifest, "--sign")[0] == 2
-    assert not manifest.exists()
-    monkeypatch.setenv(KEY_ENV, "k")
-    run(capsys, tree, "--baseline", manifest, "--sign")
-    monkeypatch.delenv(KEY_ENV)
-    code, _, err = run(capsys, "--check", manifest)
-    assert code == 2 and KEY_ENV in err
-
-
-def test_unsigned_manifest_unchanged_and_require_signature(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv(KEY_ENV, raising=False)
-    manifest = tmp_path / "plain.json"
-    run(capsys, tree, "--baseline", manifest)
-    assert "signature" not in json.loads(manifest.read_text(encoding="utf-8"))
-    assert run(capsys, "--check", manifest)[0] == 0
-    code, out, _ = run(capsys, "--check", manifest, "--require-signature")
-    assert code == 1 and "SIGNATURE MISSING" in out
-    monkeypatch.setenv(KEY_ENV, "k")
-    code, _, err = run(capsys, "--check", manifest)  # still works, but warns about a possible stripped signature
-    assert code == 0 and "unsigned" in err
-
-
-# ---------------------------------------------------------------- --quick
-
-
-def test_quick_flags_mtime_change_without_hashing(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    manifest = tmp_path / "base.json"
-    run(capsys, tree, "--baseline", manifest)
-
-    def boom(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("quick mode must not hash")
-
-    monkeypatch.setattr(hc, "hash_file", boom)
-    code, out, _ = run(capsys, "--check", manifest, "--quick")
-    assert code == 0 and "heuristic" in out
-    target = tree / "one.txt"
-    st = target.stat()
-    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
-    code, out, _ = run(capsys, "--check", manifest, "--quick")
-    assert code == 1 and "MODIFIED" in out and "one.txt" in out
-
-
-def test_quick_with_old_manifest_falls_back_to_hashing(tree: Path) -> None:
-    manifest = hc.build_manifest(tree)
-    for entry in manifest["files"].values():
-        del entry["mtime_ns"]
-    (tree / "one.txt").write_bytes(b"ONE")  # same size, different content
-    assert hc.check_manifest(manifest, quick=True)["modified"] == ["one.txt"]
-
-
-# ---------------------------------------------------------------- checksums
-
-
-def test_checksums_roundtrip_and_tamper(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    sums = tmp_path / "sums.sha256"
-    assert run(capsys, tree, "--checksums", sums)[0] == 0
-    lines = sums.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2
-    assert all(line[64:66] == "  " for line in lines)
-    code, out, _ = run(capsys, "--verify-file", sums)
-    assert code == 0 and out.count(": OK") == 2
-    (tree / "one.txt").write_bytes(b"tampered")
-    code, out, _ = run(capsys, "--verify-file", sums)
-    assert code == 1 and "one.txt: FAILED" in out
-
-
-def test_checksums_single_algo_is_used(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    sums = tmp_path / "sums.md5"
-    run(capsys, tree / "one.txt", "--checksums", sums, "--algo", "md5")
-    assert sums.read_text(encoding="utf-8").split()[0] == hashlib.md5(b"one").hexdigest()  # noqa: S324
-    assert run(capsys, "--verify-file", sums)[0] == 0
-
-
-def test_checksums_with_algos_that_exclude_sha256(
-    tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    sums = tmp_path / "sums.sha256"
-    code, out, _ = run(capsys, tree / "one.txt", "--algo", "md5", "--algo", "sha512", "--checksums", sums)
-    assert code == 0 and "VirusTotal" not in out  # SHA-256 was computed for the file only, not shown
-    assert sums.read_text(encoding="utf-8").split()[0] == hashlib.sha256(b"one").hexdigest()
-
-
-def test_verify_file_star_marker_missing_and_malformed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    good = tmp_path / "good.bin"
-    good.write_bytes(b"abc")
-    sums = tmp_path / "sums.txt"
-    sums.write_text(
-        f"{ABC_SHA256} *{good}\nnot a checksum line\n{ABC_SHA256}  {tmp_path / 'gone.bin'}\n", encoding="utf-8"
-    )
-    code, out, err = run(capsys, "--verify-file", sums)
-    assert code == 1
-    assert f"{good}: OK" in out and "gone.bin: MISSING" in out
-    assert "1 malformed" in out and "improperly formatted" in err
-
-
-def test_verify_file_input_errors_exit_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert run(capsys, "--verify-file", tmp_path / "absent.txt")[0] == 2
-    empty = tmp_path / "empty.txt"
-    empty.write_text("garbage only\n", encoding="utf-8")
-    assert run(capsys, "--verify-file", empty)[0] == 2
-
-
-# ---------------------------------------------------------------- blocklist
-
-
-def test_load_blocklist_formats(tmp_path: Path) -> None:
-    bl = tmp_path / "bad.txt"
-    bl.write_text(
-        f"# comment\n{ABC_SHA256}\n{ABC_MD5},Some Family  # trailing\n{ABC_SHA1}  Two Space Name\n\n", encoding="utf-8"
-    )
-    loaded = hc.load_blocklist(bl)
-    assert loaded[ABC_SHA256] is None
-    assert loaded[ABC_MD5] == "Some Family"
-    assert loaded[ABC_SHA1] == "Two Space Name"
-    assert hc.blocklist_hit({"sha256": ABC_SHA256}, loaded) == "sha256"
-    assert hc.blocklist_hit({"sha256": EMPTY_SHA256}, loaded) is None
-
-
-def test_blocklist_bare_named_and_miss(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    bare = tmp_path / "bare.txt"
-    bare.write_text(ABC_SHA256 + "\n", encoding="utf-8")
-    code, out, _ = run(capsys, f, "--blocklist", bare)
-    assert code == 1 and "BLOCKLIST MATCH (SHA256) — known-bad hash" in out
-    named = tmp_path / "named.txt"
-    named.write_text(f"{ABC_SHA256},TestFamily\n", encoding="utf-8")
-    code, out, _ = run(capsys, f, "--blocklist", named)
-    assert code == 1 and "BLOCKLIST MATCH (SHA256) — TestFamily" in out
-    miss = tmp_path / "miss.txt"
-    miss.write_text(EMPTY_SHA256 + "\n", encoding="utf-8")
-    code, out, _ = run(capsys, f, "--blocklist", miss)
-    assert code == 0 and "BLOCKLIST MATCH" not in out
-    assert run(capsys, f, "--blocklist", tmp_path / "absent.txt")[0] == 2
-
-
-# ---------------------------------------------------------------- duplicates, text, quiet
-
-
-def test_find_duplicates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (tmp_path / "a.txt").write_bytes(b"same content")
-    (tmp_path / "b.txt").write_bytes(b"same content")
-    (tmp_path / "c.txt").write_bytes(b"different")
-    code, out, _ = run(capsys, tmp_path, "--find-duplicates")
-    assert code == 0
-    assert "1 duplicate group(s), 12 byte(s) wasted" in out
-    section = out.split("Duplicate files")[1]
-    assert "a.txt" in section and "b.txt" in section and "c.txt" not in section
-
-
-def test_text_hash_matches_hashlib(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    code, out, _ = run(capsys, "--text", "héllo", "--algo", "sha256", "--algo", "md5")
-    assert code == 0
-    assert hashlib.sha256("héllo".encode()).hexdigest() in out
-    assert hashlib.md5("héllo".encode()).hexdigest() in out  # noqa: S324
-    assert "text input" in out and "VirusTotal" not in out
-    report = tmp_path / "t.json"
-    assert run(capsys, "--text", "hello", "--algo", "sha256", "--output", report)[0] == 0
-    saved = json.loads(report.read_text(encoding="utf-8"))
-    assert saved[0]["hashes"]["sha256"] == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-
-
-def test_quiet_scan_clean_prints_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (tmp_path / "a.txt").write_bytes(b"abc")
-    code, out, err = run(capsys, tmp_path, "--quiet")
-    assert (code, out, err) == (0, "", "")
-
-
-def test_quiet_scan_still_reports_hits(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    bl = tmp_path / "bl.txt"
-    bl.write_text(f"{ABC_SHA256},Fam\n", encoding="utf-8")
-    code, out, _ = run(capsys, f, "--blocklist", bl, "--quiet")
-    assert code == 1 and "BLOCKLIST MATCH" in out and "VirusTotal" not in out
-
-
-def test_quiet_check(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    manifest = tmp_path / "base.json"
-    run(capsys, tree, "--baseline", manifest)
-    assert run(capsys, "--check", manifest, "--quiet") == (0, "", "")
-    (tree / "one.txt").write_bytes(b"changed")
-    code, out, _ = run(capsys, "--check", manifest, "--quiet")
-    assert code == 1 and "MODIFIED" in out and "Baseline check of" not in out
-
-
-# ---------------------------------------------------------------- exclude / symlinks
-
-
-def test_exclude_glob_and_default_exclusions(tmp_path: Path) -> None:
-    (tmp_path / ".git").mkdir()
-    (tmp_path / ".git" / "config").write_bytes(b"git")
-    (tmp_path / "node_modules").mkdir()
-    (tmp_path / "node_modules" / "x.js").write_bytes(b"js")
-    (tmp_path / "keep.txt").write_bytes(b"k")
-    (tmp_path / "skip.log").write_bytes(b"s")
-    (tmp_path / "logs").mkdir()
-    (tmp_path / "logs" / "deep.txt").write_bytes(b"d")
-    names = {p.name for p in hc.iter_files([tmp_path])}
-    assert names == {"keep.txt", "skip.log", "deep.txt"}  # .git and node_modules skipped by default
-    names = {p.name for p in hc.iter_files([tmp_path], excludes=["*.log", "logs/*"])}
-    assert names == {"keep.txt"}
-
-
-def test_exclude_applies_to_scan_baseline_check(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    code, out, _ = run(capsys, tree, "--exclude", "one.txt")
-    assert "one.txt" not in out and "two.txt" in out
-    manifest = tmp_path / "base.json"
-    run(capsys, tree, "--baseline", manifest, "--exclude", "one.txt")
-    assert list(json.loads(manifest.read_text(encoding="utf-8"))["files"]) == [str(Path("sub") / "two.txt")]
-    assert run(capsys, "--check", manifest, "--exclude", "one.txt")[0] == 0
-    assert run(capsys, "--check", manifest)[0] == 1  # one.txt now shows up as NEW
-
-
-@needs_symlinks
-def test_symlinks_skipped_by_default_and_followed_on_request(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    real = tmp_path / "real"
-    real.mkdir()
-    (real / "a.txt").write_bytes(b"a")
-    scan = tmp_path / "scan"
-    scan.mkdir()
-    (scan / "plain.txt").write_bytes(b"p")
-    os.symlink(real / "a.txt", scan / "file_link.txt")
-    os.symlink(real, scan / "dir_link", target_is_directory=True)
-    code, out, err = run(capsys, scan)
-    assert "plain.txt" in out and "file_link" not in out and "a.txt" not in out
-    assert "Skipped 2 symlink(s)" in err
-    code, out, _ = run(capsys, scan, "--follow-symlinks")
-    assert "file_link.txt" in out and "dir_link" in out
-    code, out, _ = run(capsys, scan / "file_link.txt")  # explicit symlink argument is hashed
-    assert code == 0 and "file_link.txt" in out
-
-
-# ---------------------------------------------------------------- read errors
-
-
-def test_read_error_counts_in_scan_baseline_check(
-    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    manifest = tmp_path / "base.json"
-    assert run(capsys, tree, "--baseline", manifest)[0] == 0
-    real_hash_file = hc.hash_file
-
-    def flaky(path: Path, algorithms: object = hc.SUPPORTED_ALGOS) -> hc.Hashes:
-        if Path(path).name == "one.txt":
-            raise PermissionError(13, "Permission denied")
-        return real_hash_file(path, algorithms)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(hc, "hash_file", flaky)
-    code, out, err = run(capsys, tree)
-    assert code == 1 and "1 file(s) could not be read" in out and "Permission denied" in err
-    code, out, err = run(capsys, tree, "--baseline", tmp_path / "b2.json")
-    assert code == 1 and "Could not read one.txt" in err
-    assert list(json.loads((tmp_path / "b2.json").read_text(encoding="utf-8"))["files"]) == [
-        str(Path("sub") / "two.txt")
-    ]
-    code, out, _ = run(capsys, "--check", manifest)
-    assert code == 1 and "ERROR" in out and "one.txt" in out
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="chmod 0 does not block reads on Windows")
-def test_real_unreadable_file_exit_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    secret = tmp_path / "secret.txt"
-    secret.write_bytes(b"x")
-    secret.chmod(0)
-    try:
-        try:
-            secret.read_bytes()
-        except PermissionError:
-            pass
+from typing import Any
+
+__version__ = "2.1.0"
+
+CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
+SUPPORTED_ALGOS = ("md5", "sha1", "sha256", "sha512", "sha3_256", "blake2b")
+DEFAULT_ALGOS = ("md5", "sha1", "sha256")
+
+# Hash hex length -> algorithm, used to auto-detect --verify hashes and
+# checksum-file lines. SHA3-256 and BLAKE2b cannot be told apart from
+# SHA-256 / SHA-512 by length alone, so use --algo for those with --verify.
+_LENGTH_TO_ALGO = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}
+
+HMAC_ENV_VAR = "HASH_CHECKER_HMAC_KEY"
+HMAC_ALGO_NAME = "HMAC-SHA256"
+
+# Directory walks skip these names. --exclude adds to this list; it cannot remove entries.
+DEFAULT_EXCLUDES = (".git", "__pycache__", ".venv", "node_modules")
+
+PROGRESS_THRESHOLD = 20  # show progress only when more files than this are hashed
+
+Hashes = dict[str, str]
+Manifest = dict[str, Any]
+CheckResult = dict[str, list[str]]
+
+
+def _err_text(exc: OSError) -> str:
+    return exc.strerror or str(exc)
+
+
+# --------------------------------------------------------------------------
+# Core hashing
+# --------------------------------------------------------------------------
+
+
+def hash_file(file_path: Path, algorithms: Iterable[str] = SUPPORTED_ALGOS) -> Hashes:
+    """Compute several hashes for one file in a single read pass.
+
+    Returns {algorithm: hexdigest}. Raises OSError on read problems so the
+    caller decides how to report it.
+    """
+    hashers = {algo: hashlib.new(algo) for algo in algorithms}
+    with open(file_path, "rb") as handle:
+        while chunk := handle.read(CHUNK_SIZE):
+            for hasher in hashers.values():
+                hasher.update(chunk)
+    return {algo: hasher.hexdigest() for algo, hasher in hashers.items()}
+
+
+def hash_bytes(data: bytes, algorithms: Iterable[str] = SUPPORTED_ALGOS) -> Hashes:
+    """Compute several hashes of an in-memory byte string."""
+    return {algo: hashlib.new(algo, data).hexdigest() for algo in algorithms}
+
+
+def _is_excluded(name: str, rel: str, patterns: Sequence[str]) -> bool:
+    """True if a user --exclude glob matches the bare name or the relative path."""
+    rel_posix = rel.replace(os.sep, "/")
+    return any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_posix, pat) for pat in patterns)
+
+
+def iter_files(
+    paths: Iterable[str | Path],
+    *,
+    follow_symlinks: bool = False,
+    excludes: Sequence[str] = (),
+    skipped_symlinks: list[Path] | None = None,
+) -> list[Path]:
+    """Expand files/directories into a sorted list of files.
+
+    Directory walks skip DEFAULT_EXCLUDES plus any user ``excludes`` globs, and
+    (unless ``follow_symlinks``) do not descend into symlinked directories and
+    skip symlinked files; skipped symlinks are appended to ``skipped_symlinks``.
+    A path given explicitly on the command line is always honoured.
+    """
+    files: list[Path] = []
+    for raw in paths:
+        path = Path(raw)
+        if path.is_dir():
+            found: list[Path] = []
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=follow_symlinks):
+                base = Path(dirpath)
+                kept: list[str] = []
+                for name in sorted(dirnames):
+                    full = base / name
+                    if name in DEFAULT_EXCLUDES or _is_excluded(name, str(full.relative_to(path)), excludes):
+                        continue
+                    if not follow_symlinks and full.is_symlink():
+                        if skipped_symlinks is not None:
+                            skipped_symlinks.append(full)
+                        continue
+                    kept.append(name)
+                dirnames[:] = kept
+                for name in filenames:
+                    full = base / name
+                    if name in DEFAULT_EXCLUDES or _is_excluded(name, str(full.relative_to(path)), excludes):
+                        continue
+                    if not follow_symlinks and full.is_symlink():
+                        if skipped_symlinks is not None:
+                            skipped_symlinks.append(full)
+                        continue
+                    if full.is_file():
+                        found.append(full)
+            files.extend(sorted(found))
+        elif path.is_file():
+            files.append(path)
         else:
-            pytest.skip("running with privileges that ignore file modes (e.g. root)")
-        code, out, _ = run(capsys, tmp_path)
-        assert code == 1 and "1 file(s) could not be read" in out
+            print(f"[!] Skipping, not found: {path}", file=sys.stderr)
+    return files
+
+
+def detect_algorithm(hash_value: str) -> str | None:
+    """Guess the algorithm of a hex hash from its length."""
+    return _LENGTH_TO_ALGO.get(len(hash_value.strip()))
+
+
+# --------------------------------------------------------------------------
+# Progress (stderr only, never stdout)
+# --------------------------------------------------------------------------
+
+
+def _stderr_is_tty() -> bool:
+    try:
+        return bool(sys.stderr.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+class Progress:
+    """A single self-erasing ``Hashing… N/M files`` line on stderr."""
+
+    def __init__(self, total: int, enabled: bool = True) -> None:
+        self.total = total
+        self.done = 0
+        self._width = 0
+        self.active = enabled and total > PROGRESS_THRESHOLD and _stderr_is_tty()
+
+    def advance(self) -> None:
+        self.done += 1
+        if not self.active:
+            return
+        message = f"Hashing… {self.done}/{self.total} files"
+        self._width = max(self._width, len(message))
+        sys.stderr.write("\r" + message.ljust(self._width))
+        sys.stderr.flush()
+
+    def close(self) -> None:
+        if self.active and self._width:
+            sys.stderr.write("\r" + " " * self._width + "\r")
+            sys.stderr.flush()
+        self.active = False
+
+
+# --------------------------------------------------------------------------
+# Blocklist (known-bad hashes)
+# --------------------------------------------------------------------------
+
+
+def load_blocklist(blocklist_path: Path) -> dict[str, str | None]:
+    """Load known-bad hashes into {hash: name-or-None}.
+
+    Each line may be a bare hash, ``hash,name`` or ``hash  name`` (the name is a
+    malware family or label). ``#`` starts a comment; blank lines are ignored.
+    """
+    bad: dict[str, str | None] = {}
+    for line in blocklist_path.read_text(encoding="utf-8").splitlines():
+        entry = line.split("#", 1)[0].strip()
+        if not entry:
+            continue
+        parts = entry.split(",", 1) if "," in entry else entry.split(None, 1)
+        digest = parts[0].strip().lower()
+        name = parts[1].strip() if len(parts) > 1 else ""
+        if digest:
+            bad[digest] = name or None
+    return bad
+
+
+def blocklist_match(hashes: Hashes, blocklist: dict[str, str | None]) -> tuple[str, str | None] | None:
+    """Return (algorithm, name) for the first blocklisted hash, else None."""
+    for algo, digest in hashes.items():
+        key = digest.lower()
+        if key in blocklist:
+            return algo, blocklist[key]
+    return None
+
+
+def blocklist_hit(hashes: Hashes, blocklist: dict[str, str | None]) -> str | None:
+    """Return the algorithm whose hash is blocklisted, else None."""
+    match = blocklist_match(hashes, blocklist)
+    return match[0] if match else None
+
+
+# --------------------------------------------------------------------------
+# HMAC signing of manifests
+# --------------------------------------------------------------------------
+
+
+def _get_hmac_key() -> bytes | None:
+    value = os.environ.get(HMAC_ENV_VAR)
+    return value.encode("utf-8") if value else None
+
+
+def _signing_payload(manifest: Manifest) -> bytes:
+    body = {"created_utc": manifest["created_utc"], "root": manifest["root"], "files": manifest["files"]}
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def sign_manifest(manifest: Manifest, key: bytes) -> str:
+    """HMAC-SHA256 (hex) over the canonical JSON of created_utc, root and files."""
+    return hmac.new(key, _signing_payload(manifest), hashlib.sha256).hexdigest()
+
+
+def verify_signature(manifest: Manifest, key: bytes) -> bool:
+    """Constant-time check of a manifest's stored signature. Malformed -> False."""
+    signature = manifest.get("signature")
+    if not isinstance(signature, dict) or signature.get("algo") != HMAC_ALGO_NAME:
+        return False
+    stored = signature.get("value")
+    if not isinstance(stored, str):
+        return False
+    try:
+        expected = sign_manifest(manifest, key)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected.encode("utf-8"), stored.encode("utf-8"))
+
+
+# --------------------------------------------------------------------------
+# Baseline manifest (file integrity monitoring)
+# --------------------------------------------------------------------------
+
+
+def build_manifest(
+    root: Path,
+    *,
+    follow_symlinks: bool = False,
+    excludes: Sequence[str] = (),
+    errors: list[str] | None = None,
+    skipped_symlinks: list[Path] | None = None,
+    show_progress: bool = False,
+) -> Manifest:
+    """Hash every file under root into a baseline manifest dict.
+
+    Unreadable files are listed in ``errors`` (as ``"path: reason"``) and left
+    out of the manifest. If no ``errors`` list is given, OSError propagates.
+    """
+    files = iter_files([root], follow_symlinks=follow_symlinks, excludes=excludes, skipped_symlinks=skipped_symlinks)
+    entries: dict[str, dict[str, Any]] = {}
+    progress = Progress(len(files), show_progress)
+    try:
+        for file_path in files:
+            rel = str(file_path.relative_to(root))
+            try:
+                stat = file_path.stat()
+                digest = hash_file(file_path, ("sha256",))["sha256"]
+            except OSError as exc:
+                if errors is None:
+                    raise
+                errors.append(f"{rel}: {_err_text(exc)}")
+            else:
+                entries[rel] = {"sha256": digest, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+            progress.advance()
     finally:
-        secret.chmod(0o600)
+        progress.close()
+    return {
+        "tool": "file-hash-checker",
+        "version": __version__,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "root": str(root),
+        "files": entries,
+    }
 
 
-# ---------------------------------------------------------------- reports, progress, CLI behaviour
+def check_manifest(
+    manifest: Manifest,
+    *,
+    root_override: Path | None = None,
+    quick: bool = False,
+    follow_symlinks: bool = False,
+    excludes: Sequence[str] = (),
+    skipped_symlinks: list[Path] | None = None,
+    show_progress: bool = False,
+) -> CheckResult:
+    """Compare the current state of the root directory against the baseline.
+
+    The root is ``root_override`` if given, else ``manifest['root']``. In quick
+    mode a file with a stored ``mtime_ns`` is compared by size and mtime only
+    (no hashing); entries without ``mtime_ns`` (v2.0.0 manifests) are hashed.
+
+    Returns {"ok", "modified", "missing", "new", "errors"} lists.
+    """
+    root = root_override if root_override is not None else Path(manifest["root"])
+    baseline: dict[str, dict[str, Any]] = manifest["files"]
+    current: dict[str, Path] = {}
+    if root.is_dir():
+        found = iter_files(
+            [root], follow_symlinks=follow_symlinks, excludes=excludes, skipped_symlinks=skipped_symlinks
+        )
+        current = {str(path.relative_to(root)): path for path in found}
+
+    result: CheckResult = {"ok": [], "modified": [], "missing": [], "new": [], "errors": []}
+    to_hash = 0 if quick else sum(1 for rel in baseline if rel in current)
+    progress = Progress(to_hash, show_progress)
+    try:
+        for rel, info in baseline.items():
+            file_path = current.get(rel)
+            if file_path is None:
+                result["missing"].append(rel)
+                continue
+            try:
+                if quick and "mtime_ns" in info:
+                    stat = file_path.stat()
+                    same = stat.st_size == info.get("size") and stat.st_mtime_ns == info["mtime_ns"]
+                else:
+                    same = hash_file(file_path, ("sha256",))["sha256"] == info["sha256"]
+                    progress.advance()
+            except OSError as exc:
+                result["errors"].append(f"{rel}: {_err_text(exc)}")
+                continue
+            result["ok" if same else "modified"].append(rel)
+    finally:
+        progress.close()
+    result["new"] = [rel for rel in current if rel not in baseline]
+    return result
 
 
-def test_check_output_json_and_csv(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    manifest = tmp_path / "base.json"
-    run(capsys, tree, "--baseline", manifest)
-    (tree / "one.txt").write_bytes(b"changed")
-    (tree / "new.txt").write_bytes(b"n")
-    (tree / "sub" / "two.txt").unlink()
-    report = tmp_path / "check.json"
-    assert run(capsys, "--check", manifest, "--output", report)[0] == 1
-    data = json.loads(report.read_text(encoding="utf-8"))
-    assert data["modified"] == ["one.txt"] and data["new"] == ["new.txt"]
-    assert data["missing"] == [str(Path("sub") / "two.txt")] and data["ok"] == [] and data["errors"] == []
-    csv_path = tmp_path / "check.csv"
-    run(capsys, "--check", manifest, "--output", csv_path)
-    rows = csv_path.read_text(encoding="utf-8").splitlines()
-    assert rows[0] == "status,file" and "MODIFIED,one.txt" in rows
+# --------------------------------------------------------------------------
+# Duplicates and coreutils checksum files
+# --------------------------------------------------------------------------
 
 
-def test_scan_reports_json_csv_txt(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    for name in ("r.json", "r.csv", "r.txt"):
-        assert run(capsys, f, "--algo", "sha256", "--output", tmp_path / name)[0] == 0
-        assert ABC_SHA256 in (tmp_path / name).read_text(encoding="utf-8")
+def find_duplicate_groups(digests: Sequence[tuple[Path, int, Hashes]], algo: str) -> list[tuple[str, int, list[Path]]]:
+    """Group files by digest; return (digest, size, files) for groups of 2+."""
+    groups: dict[str, list[tuple[Path, int]]] = {}
+    for file_path, size, hashes in digests:
+        groups.setdefault(hashes[algo], []).append((file_path, size))
+    return [(digest, members[0][1], [m[0] for m in members]) for digest, members in groups.items() if len(members) > 1]
 
 
-def test_progress_only_on_stderr_tty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def write_checksums(digests: Sequence[tuple[Path, int, Hashes]], algo: str, output_path: Path) -> None:
+    """Write a coreutils-style file: ``<hex>␣␣<path>`` per line, LF line endings."""
+    with open(output_path, "w", encoding="utf-8", newline="\n") as handle:
+        for file_path, _size, hashes in digests:
+            handle.write(f"{hashes[algo]}  {file_path.as_posix()}\n")
+
+
+_CHECKSUM_LINE = re.compile(r"^([0-9a-fA-F]+) [ *](.+)$")
+
+
+def parse_checksum_line(line: str) -> tuple[str, str, str] | None:
+    """Parse ``hash␣␣path`` or ``hash␣*path``; return (algorithm, hash, path) or None."""
+    match = _CHECKSUM_LINE.match(line)
+    if not match:
+        return None
+    digest = match.group(1).lower()
+    algo = detect_algorithm(digest)
+    if algo is None:
+        return None
+    return algo, digest, match.group(2)
+
+
+# --------------------------------------------------------------------------
+# Reporting
+# --------------------------------------------------------------------------
+
+
+def print_file_result(
+    file_path: Path | str,
+    hashes: Hashes,
+    hit_algo: str | None,
+    hit_name: str | None = None,
+    *,
+    virustotal: bool = True,
+    show_hashes: bool = True,
 ) -> None:
-    for i in range(25):
-        (tmp_path / f"f{i}.txt").write_bytes(str(i).encode())
-    monkeypatch.setattr(hc, "_stderr_is_tty", lambda: True)
-    code, out, err = run(capsys, tmp_path, "--algo", "sha256")
-    assert code == 0 and "Hashing" not in out
-    assert "Hashing… 25/25 files" in err and err.endswith("\r")  # erased at the end
-    code, out, err = run(capsys, tmp_path, "--algo", "sha256", "--no-progress")
-    assert "Hashing" not in err
-    monkeypatch.setattr(hc, "_stderr_is_tty", lambda: False)
-    assert "Hashing" not in run(capsys, tmp_path, "--algo", "sha256")[2]
+    print(f"\n== {file_path} ==")
+    if show_hashes:
+        for algo, digest in hashes.items():
+            print(f"{algo.upper():9} {digest}")
+        if virustotal and "sha256" in hashes:
+            print(f"VirusTotal  https://www.virustotal.com/gui/file/{hashes['sha256']}")
+    if hit_algo:
+        if hit_name:
+            print(f"!! BLOCKLIST MATCH ({hit_algo.upper()}) — {hit_name}")
+        else:
+            print(
+                f"!! BLOCKLIST MATCH ({hit_algo.upper()}) — known-bad hash, treat as malicious until proven otherwise"
+            )
 
 
-def test_interactive_fallback_eof_and_interrupt(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def write_report(records: list[dict[str, Any]], output_path: Path) -> None:
+    """Write scan records to .json, .csv, or .txt based on extension."""
+    suffix = output_path.suffix.lower()
+    if suffix == ".json":
+        output_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+    elif suffix == ".csv":
+        fieldnames = ["file", "size", "algorithm", "hash", "blocklist_match", "blocklist_name"]
+        with open(output_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for record in records:
+                for algo, digest in record["hashes"].items():
+                    writer.writerow(
+                        {
+                            "file": record["file"],
+                            "size": record["size"],
+                            "algorithm": algo,
+                            "hash": digest,
+                            "blocklist_match": record["blocklist_match"] or "",
+                            "blocklist_name": record.get("blocklist_name") or "",
+                        }
+                    )
+    else:  # plain text
+        lines = []
+        for record in records:
+            lines.append(f"== {record['file']} ({record['size']} bytes) ==")
+            for algo, digest in record["hashes"].items():
+                lines.append(f"{algo.upper():9} {digest}")
+            if record["blocklist_match"]:
+                name = record.get("blocklist_name")
+                lines.append(
+                    f"!! BLOCKLIST MATCH ({record['blocklist_match'].upper()})" + (f" — {name}" if name else "")
+                )
+            lines.append("")
+        output_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def write_check_report(
+    result: CheckResult, output_path: Path, *, manifest: Manifest, root: Path, signed: bool, quick: bool
 ) -> None:
-    def raise_eof(_prompt: str = "") -> str:
-        raise EOFError
+    """Write --check results: JSON if the path ends in .json, otherwise CSV."""
+    if output_path.suffix.lower() == ".json":
+        payload: dict[str, Any] = {
+            "tool": "file-hash-checker",
+            "version": __version__,
+            "root": str(root),
+            "created_utc": manifest["created_utc"],
+            "signature": "valid" if signed else "unsigned",
+            "quick": quick,
+            **result,
+        }
+        output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return
+    with open(output_path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["status", "file"])
+        for status, key in (
+            ("OK", "ok"),
+            ("MODIFIED", "modified"),
+            ("MISSING", "missing"),
+            ("NEW", "new"),
+            ("ERROR", "errors"),
+        ):
+            for item in result[key]:
+                writer.writerow([status, item])
 
-    def raise_interrupt(_prompt: str = "") -> str:
-        raise KeyboardInterrupt
 
-    monkeypatch.setattr("builtins.input", raise_eof)
-    assert hc.main([]) == 2
-    monkeypatch.setattr("builtins.input", raise_interrupt)
-    assert hc.main([]) == 2
-    monkeypatch.setattr("builtins.input", lambda _p="": "   ")
-    assert hc.main([]) == 2
-    assert "Traceback" not in capsys.readouterr().err
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
 
 
-def test_interactive_fallback_still_works(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    monkeypatch.setattr("builtins.input", lambda _p="": str(f))
-    code, out, _ = run(capsys)
-    assert code == 0 and ABC_SHA256 in out
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="hash_checker",
+        description="File Integrity & Hash Checker — hash, verify, baseline and blocklist-check files.",
+        epilog=(
+            "Directory walks skip .git, __pycache__, .venv and node_modules by default; "
+            "--exclude adds to that list. MD5/SHA-1 are for integrity and IOC matching only."
+        ),
+    )
+    parser.add_argument("paths", nargs="*", help="File(s) or directory(ies) to hash. Omit to be prompted.")
+    parser.add_argument(
+        "--algo",
+        action="append",
+        choices=SUPPORTED_ALGOS,
+        help="Hash algorithm to compute (repeatable). Default: md5, sha1, sha256.",
+    )
+    parser.add_argument(
+        "--verify",
+        metavar="HASH",
+        help="Verify the single given file against this known hash "
+        "(algorithm auto-detected by length, or set with --algo, e.g. for sha3_256).",
+    )
+    parser.add_argument(
+        "--verify-file", metavar="CHECKSUMS", help="Verify a coreutils-style checksum file (sha256sum, md5sum, ...)."
+    )
+    parser.add_argument(
+        "--checksums",
+        metavar="FILE",
+        help="Also write a sha256sum-format checksum file (SHA-256, or the single --algo given).",
+    )
+    parser.add_argument(
+        "--baseline", metavar="MANIFEST.json", help="Write a baseline manifest for the given directory."
+    )
+    parser.add_argument(
+        "--sign",
+        action="store_true",
+        help=f"With --baseline: sign the manifest with HMAC-SHA256 using the key in ${HMAC_ENV_VAR}.",
+    )
+    parser.add_argument(
+        "--check",
+        metavar="MANIFEST.json",
+        help="Check a directory against a baseline manifest; reports modified/missing/new files.",
+    )
+    parser.add_argument(
+        "--root", metavar="DIR", help="With --check: check DIR instead of the root stored in the manifest."
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="With --check: compare size and mtime only, without hashing (a heuristic; can be evaded).",
+    )
+    parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="With --check: fail (exit 1) if the manifest is not signed.",
+    )
+    parser.add_argument(
+        "--blocklist",
+        metavar="FILE",
+        help="Text file of known-bad hashes (bare hash, 'hash,name' or 'hash  name' per line).",
+    )
+    parser.add_argument("--find-duplicates", action="store_true", help="Report groups of identical files (scan mode).")
+    parser.add_argument("--text", metavar="STRING", help="Hash this text (UTF-8) instead of files.")
+    parser.add_argument(
+        "--exclude", metavar="GLOB", action="append", help="Skip files/dirs matching GLOB (repeatable)."
+    )
+    parser.add_argument(
+        "--follow-symlinks", action="store_true", help="Follow symlinks during directory walks (default: skip them)."
+    )
+    parser.add_argument("--output", metavar="FILE", help="Also write results to this file (.json, .csv, or .txt).")
+    parser.add_argument(
+        "--quiet", action="store_true", help="Scan/check: print only findings and errors (nothing when clean)."
+    )
+    parser.add_argument("--no-progress", action="store_true", help="Never show the stderr progress line.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = parser.parse_args(argv)
+
+    modes = [bool(args.check), bool(args.verify_file), args.text is not None, bool(args.baseline), bool(args.verify)]
+    if sum(modes) > 1:
+        parser.error("choose only one of --check, --verify-file, --text, --baseline, --verify")
+    if (args.checksums or args.find_duplicates) and any(modes):
+        parser.error("--checksums and --find-duplicates only work in scan mode")
+    if args.sign and not args.baseline:
+        parser.error("--sign requires --baseline")
+    if (args.quick or args.root or args.require_signature) and not args.check:
+        parser.error("--quick, --root and --require-signature require --check")
+    if args.text is not None and args.paths:
+        parser.error("--text does not take path arguments")
+    return args
 
 
-def test_exit_codes_and_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"abc")
-    assert run(capsys, f)[0] == 0
-    assert run(capsys, tmp_path / "nope")[0] == 2
-    empty = tmp_path / "emptydir"
-    empty.mkdir()
-    assert run(capsys, empty)[0] == 2
-    for bad in (
-        ["--sign"],
-        ["--quick"],
-        [str(f), "--text", "x"],
-        [str(f), "--verify", ABC_SHA256, "--baseline", "m.json"],
-    ):
-        with pytest.raises(SystemExit) as excinfo:
-            hc.main(bad)
-        assert excinfo.value.code == 2
-    capsys.readouterr()
+def _harden_output() -> None:
+    """Never crash on characters a legacy console encoding cannot show."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                reconfigure(errors="replace")
+
+
+def _show_progress(args: argparse.Namespace) -> bool:
+    return not (args.no_progress or args.quiet)
+
+
+def _note_symlinks(skipped: list[Path], quiet: bool) -> None:
+    if skipped and not quiet:
+        print(f"[i] Skipped {len(skipped)} symlink(s) — use --follow-symlinks to include them.", file=sys.stderr)
+
+
+def _checksum_algo(args: argparse.Namespace) -> str:
+    """SHA-256 unless exactly one --algo was given."""
+    return str(args.algo[0]) if args.algo and len(args.algo) == 1 else "sha256"
+
+
+def _load_manifest(manifest_path: Path) -> Manifest | None:
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"[-] Could not read manifest {manifest_path}: {exc}", file=sys.stderr)
+        return None
+    valid = (
+        isinstance(data, dict)
+        and "root" in data
+        and "created_utc" in data
+        and isinstance(data.get("files"), dict)
+        and all(isinstance(v, dict) and "sha256" in v for v in data["files"].values())
+    )
+    if not valid:
+        print(f"[-] {manifest_path} is not a valid file-hash-checker manifest.", file=sys.stderr)
+        return None
+    manifest: Manifest = data
+    return manifest
+
+
+def _run_check(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.check)
+    if not manifest_path.is_file():
+        print(f"[-] Manifest not found: {manifest_path}", file=sys.stderr)
+        return 2
+    manifest = _load_manifest(manifest_path)
+    if manifest is None:
+        return 2
+
+    signed = "signature" in manifest
+    key = _get_hmac_key()
+    if signed:
+        if key is None:
+            print(f"[-] This manifest is signed; set ${HMAC_ENV_VAR} to the signing key to check it.", file=sys.stderr)
+            return 2
+        if not verify_signature(manifest, key):
+            print("SIGNATURE INVALID — this manifest may have been tampered with; results are not trustworthy.")
+            return 1
+    elif args.require_signature:
+        print("SIGNATURE MISSING — --require-signature was given but this manifest is not signed.")
+        return 1
+    elif key is not None:
+        print(
+            f"[!] Warning: ${HMAC_ENV_VAR} is set but this manifest is unsigned; "
+            "anyone who can edit it can hide changes. Use --require-signature to insist on a signature.",
+            file=sys.stderr,
+        )
+
+    root_override: Path | None = None
+    if args.root:
+        root_override = Path(args.root)
+        if not root_override.is_dir():
+            print(f"[-] --root is not a directory: {root_override}", file=sys.stderr)
+            return 2
+    root = root_override if root_override is not None else Path(manifest["root"])
+
+    skipped: list[Path] = []
+    result = check_manifest(
+        manifest,
+        root_override=root_override,
+        quick=args.quick,
+        follow_symlinks=args.follow_symlinks,
+        excludes=args.exclude or [],
+        skipped_symlinks=skipped,
+        show_progress=_show_progress(args),
+    )
+    problems = len(result["modified"]) + len(result["missing"]) + len(result["new"])
+    errors = result["errors"]
+    anything = bool(problems or errors)
+
+    if not args.quiet:
+        print(f"Baseline check of {root} (created {manifest['created_utc']}):")
+        if root_override is not None:
+            print(f"  Root overridden with --root (manifest stored: {manifest['root']})")
+        if signed:
+            print(f"  Signature valid ({HMAC_ALGO_NAME})")
+        print(f"  OK       {len(result['ok'])} file(s) unchanged")
+    for label, key_name in (("MODIFIED", "modified"), ("MISSING", "missing"), ("NEW", "new"), ("ERROR", "errors")):
+        for item in result[key_name]:
+            print(f"  {label:9} {item}")
+    if errors:
+        print(f"\n[!] {len(errors)} file(s) could not be read.")
+    if problems:
+        print(f"\n[!] {problems} difference(s) found.")
+    elif not errors and not args.quiet:
+        print("\n[+] All files match the baseline.")
+    if args.quick and not (args.quiet and not anything):
+        print(
+            "[i] Quick mode is a heuristic: it compares size and mtime only, "
+            "so a same-size edit with a preserved timestamp can evade it."
+        )
+    _note_symlinks(skipped, args.quiet)
+
+    if args.output:
+        write_check_report(result, Path(args.output), manifest=manifest, root=root, signed=signed, quick=args.quick)
+        if not args.quiet:
+            print(f"[+] Report written to {args.output}")
+    return 1 if anything else 0
+
+
+def _run_baseline(args: argparse.Namespace, paths: list[str]) -> int:
+    root = Path(paths[0])
+    if not root.is_dir():
+        print(f"[-] Baseline needs a directory, got: {root}", file=sys.stderr)
+        return 2
+    key: bytes | None = None
+    if args.sign:
+        key = _get_hmac_key()
+        if key is None:
+            print(f"[-] --sign needs a key: set the ${HMAC_ENV_VAR} environment variable.", file=sys.stderr)
+            return 2
+    errors: list[str] = []
+    skipped: list[Path] = []
+    manifest = build_manifest(
+        root,
+        follow_symlinks=args.follow_symlinks,
+        excludes=args.exclude or [],
+        errors=errors,
+        skipped_symlinks=skipped,
+        show_progress=_show_progress(args),
+    )
+    if key is not None:
+        manifest["signature"] = {"algo": HMAC_ALGO_NAME, "value": sign_manifest(manifest, key)}
+    out = Path(args.baseline)
+    try:
+        out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"[-] Could not write baseline {out}: {_err_text(exc)}", file=sys.stderr)
+        return 2
+    signed_note = f", signed ({HMAC_ALGO_NAME})" if key is not None else ""
+    print(f"[+] Baseline written to {out} — {len(manifest['files'])} file(s) hashed{signed_note}.")
+    for item in errors:
+        print(f"[!] Could not read {item}", file=sys.stderr)
+    if errors:
+        print(f"[!] {len(errors)} file(s) could not be read.")
+    _note_symlinks(skipped, False)
+    return 1 if errors else 0
+
+
+def _load_blocklist_arg(args: argparse.Namespace) -> tuple[dict[str, str | None], bool]:
+    """Return (blocklist, ok). ok is False if the file could not be read."""
+    if not args.blocklist:
+        return {}, True
+    blocklist_path = Path(args.blocklist)
+    if not blocklist_path.is_file():
+        print(f"[-] Blocklist not found: {blocklist_path}", file=sys.stderr)
+        return {}, False
+    try:
+        return load_blocklist(blocklist_path), True
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"[-] Could not read blocklist {blocklist_path}: {exc}", file=sys.stderr)
+        return {}, False
+
+
+def _run_verify(args: argparse.Namespace, paths: list[str]) -> int:
+    skipped: list[Path] = []
+    files = iter_files(
+        paths, follow_symlinks=args.follow_symlinks, excludes=args.exclude or [], skipped_symlinks=skipped
+    )
+    if not files:
+        print("[-] No files to process.", file=sys.stderr)
+        return 2
+    if len(files) != 1:
+        print("[-] --verify works on exactly one file.", file=sys.stderr)
+        return 2
+    expected = args.verify.strip().lower()
+    algo: str | None
+    if args.algo:
+        if len(args.algo) != 1:
+            print("[-] --verify takes at most one --algo.", file=sys.stderr)
+            return 2
+        algo = args.algo[0]
+        if len(expected) != hashlib.new(str(algo)).digest_size * 2:
+            print(
+                f"[-] That hash is {len(expected)} characters long, which does not fit {str(algo).upper()}.",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        algo = detect_algorithm(expected)
+        if algo is None:
+            print(
+                "[-] Could not detect hash algorithm from its length "
+                "(expected MD5/SHA-1/SHA-256/SHA-512; use --algo for SHA3-256 or BLAKE2b).",
+                file=sys.stderr,
+            )
+            return 2
+    try:
+        actual = hash_file(files[0], (algo,))[algo]
+    except OSError as exc:
+        print(f"[-] Could not read {files[0]}: {_err_text(exc)}", file=sys.stderr)
+        return 2
+    print(f"File     {files[0]}")
+    print(f"Expected {algo.upper()}: {expected}")
+    print(f"Actual   {algo.upper()}: {actual}")
+    if actual == expected:
+        print("[+] MATCH — file integrity verified.")
+        return 0
+    print("[-] MISMATCH — file differs from the known-good hash.")
+    return 1
+
+
+def _run_verify_file(args: argparse.Namespace) -> int:
+    sums_path = Path(args.verify_file)
+    try:
+        text = sums_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"[-] Could not read checksum file {sums_path}: {exc}", file=sys.stderr)
+        return 2
+    ok = failed = missing = malformed = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parsed = parse_checksum_line(line)
+        if parsed is None:
+            malformed += 1
+            print(f"[!] {sums_path}:{lineno}: improperly formatted checksum line, skipped", file=sys.stderr)
+            continue
+        algo, expected, rel = parsed
+        target = Path(rel)
+        if not target.is_file():
+            print(f"{rel}: MISSING")
+            missing += 1
+            continue
+        try:
+            actual = hash_file(target, (algo,))[algo]
+        except OSError as exc:
+            print(f"{rel}: FAILED")
+            print(f"[!] {rel}: could not be read ({_err_text(exc)})", file=sys.stderr)
+            failed += 1
+            continue
+        if actual == expected:
+            print(f"{rel}: OK")
+            ok += 1
+        else:
+            print(f"{rel}: FAILED")
+            failed += 1
+    if ok + failed + missing == 0:
+        print(f"[-] No properly formatted checksum lines found in {sums_path}.", file=sys.stderr)
+        return 2
+    summary = f"{ok} OK, {failed} FAILED, {missing} MISSING"
+    if malformed:
+        summary += f", {malformed} malformed line(s) skipped"
+    print(f"\n{'[-]' if failed or missing else '[+]'} {summary}.")
+    return 1 if failed or missing else 0
+
+
+def _make_record(label: str, size: int, hashes: Hashes, match: tuple[str, str | None] | None) -> dict[str, Any]:
+    return {
+        "file": label,
+        "size": size,
+        "hashes": hashes,
+        "blocklist_match": match[0] if match else None,
+        "blocklist_name": match[1] if match else None,
+    }
+
+
+def _run_text(args: argparse.Namespace, algorithms: tuple[str, ...], blocklist: dict[str, str | None]) -> int:
+    data = str(args.text).encode("utf-8", errors="surrogateescape")
+    hashes = hash_bytes(data, algorithms)
+    match = blocklist_match(hashes, blocklist) if blocklist else None
+    print_file_result("text input", hashes, match[0] if match else None, match[1] if match else None, virustotal=False)
+    if args.output:
+        write_report([_make_record("(text input)", len(data), hashes, match)], Path(args.output))
+        print(f"[+] Report written to {args.output}")
+    return 1 if match else 0
+
+
+def _run_scan(
+    args: argparse.Namespace, paths: list[str], algorithms: tuple[str, ...], blocklist: dict[str, str | None]
+) -> int:
+    skipped: list[Path] = []
+    files = iter_files(
+        paths, follow_symlinks=args.follow_symlinks, excludes=args.exclude or [], skipped_symlinks=skipped
+    )
+    if not files:
+        _note_symlinks(skipped, args.quiet)
+        print("[-] No files to process.", file=sys.stderr)
+        return 2
+
+    # Extra algorithms (for --checksums / --find-duplicates) are computed in the same read pass.
+    needed = [_checksum_algo(args)] if (args.checksums or args.find_duplicates) else []
+    compute = tuple(dict.fromkeys((*algorithms, *needed)))
+
+    # Phase 1: hash everything (progress line on stderr), phase 2: print in file order.
+    outcomes: list[tuple[Path, Hashes | None, int, str]] = []
+    progress = Progress(len(files), _show_progress(args))
+    try:
+        for file_path in files:
+            try:
+                size = file_path.stat().st_size
+                computed = hash_file(file_path, compute)
+            except OSError as exc:
+                outcomes.append((file_path, None, 0, _err_text(exc)))
+            else:
+                outcomes.append((file_path, computed, size, ""))
+            progress.advance()
+    finally:
+        progress.close()
+
+    records: list[dict[str, Any]] = []
+    digests: list[tuple[Path, int, Hashes]] = []
+    hits = 0
+    read_errors = 0
+    for file_path, full, size, error in outcomes:
+        if full is None:
+            read_errors += 1
+            print(f"\n== {file_path} ==\n[!] Could not read file: {error}", file=sys.stderr)
+            continue
+        shown = {algo: full[algo] for algo in algorithms}
+        match = blocklist_match(shown, blocklist) if blocklist else None
+        hits += 1 if match else 0
+        if not args.quiet or match:
+            print_file_result(
+                file_path, shown, match[0] if match else None, match[1] if match else None, show_hashes=not args.quiet
+            )
+        records.append(_make_record(str(file_path), size, shown, match))
+        digests.append((file_path, size, full))
+
+    if not args.quiet or hits or read_errors:
+        print(f"\n[+] {len(records)} file(s) hashed" + (f", {hits} blocklist match(es)." if blocklist else "."))
+    if read_errors:
+        print(f"[!] {read_errors} file(s) could not be read.")
+    _note_symlinks(skipped, args.quiet)
+
+    if args.find_duplicates:
+        algo = _checksum_algo(args)
+        groups = find_duplicate_groups(digests, algo)
+        if groups:
+            print(f"\nDuplicate files ({algo.upper()}):")
+            wasted = 0
+            for digest, size, members in groups:
+                wasted += size * (len(members) - 1)
+                print(f"  {digest}  ({len(members)} files, {size} bytes each)")
+                for member in members:
+                    print(f"    {member}")
+            print(f"\n[+] {len(groups)} duplicate group(s), {wasted} byte(s) wasted.")
+        elif not args.quiet:
+            print("\n[+] No duplicate files found.")
+
+    if args.checksums:
+        write_checksums(digests, _checksum_algo(args), Path(args.checksums))
+        if not args.quiet:
+            print(f"[+] Checksums written to {args.checksums} ({_checksum_algo(args).upper()})")
+    if args.output:
+        write_report(records, Path(args.output))
+        if not args.quiet:
+            print(f"[+] Report written to {args.output}")
+    return 1 if hits or read_errors else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _harden_output()
+    args = parse_args(argv)
+    algorithms = tuple(args.algo) if args.algo else DEFAULT_ALGOS
+
+    if args.check:
+        return _run_check(args)
+    if args.verify_file:
+        return _run_verify_file(args)
+    if args.text is not None:
+        blocklist, ok = _load_blocklist_arg(args)
+        return _run_text(args, algorithms, blocklist) if ok else 2
+
+    paths = list(args.paths)
+    if not paths:
+        try:
+            entered = input("Enter file or directory path: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[-] No input received.", file=sys.stderr)
+            return 2
+        if not entered:
+            print("[-] No path given.", file=sys.stderr)
+            return 2
+        paths = [entered]
+
+    if args.baseline:
+        return _run_baseline(args, paths)
+
+    blocklist, ok = _load_blocklist_arg(args)
+    if not ok:
+        return 2
+    if args.verify:
+        return _run_verify(args, paths)
+    return _run_scan(args, paths, algorithms, blocklist)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
