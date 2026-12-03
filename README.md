@@ -4,6 +4,7 @@
 ![License](https://img.shields.io/github/license/faizi-cybsec/file-hash-checker)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
+[![RepoGrade](https://www.repo-grade.com/api/badge/faizi-cybsec/file-hash-checker)](https://www.repo-grade.com/report/faizi-cybsec/file-hash-checker)
 
 A zero-dependency Python command-line tool that generates cryptographic hashes to verify file integrity, monitor directories for tampering (with optional HMAC-signed baselines), and flag known-bad files — supporting digital forensics and SOC triage workflows.
 
